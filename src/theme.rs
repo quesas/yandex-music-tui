@@ -108,6 +108,37 @@ impl Theme {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Decor {
+    #[default]
+    Standard,
+    NewYear,
+}
+
+impl Decor {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Standard => "Стандартное",
+            Self::NewYear => "Новогоднее",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Standard => Self::NewYear,
+            Self::NewYear => Self::Standard,
+        }
+    }
+
+    pub fn prev(self) -> Self {
+        self.next()
+    }
+
+    pub fn festive(self) -> bool {
+        self == Self::NewYear
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Palette {
     pub bg: Color,

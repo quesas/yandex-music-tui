@@ -8,12 +8,13 @@ use crate::lyrics::Lyrics;
 use crate::mpris::{MprisCommand, MprisSnapshot, MprisTrack};
 use crate::player::engine::PlayState;
 use crate::player::{RepeatMode, TrackEnd};
+use crate::theme::Decor;
 use crate::ui;
 use anyhow::Context;
 use rand::seq::SliceRandom;
 use ratatui::widgets::ListState;
 use std::collections::HashSet;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 const TICK_MS: u64 = 250;
@@ -22,7 +23,7 @@ const SEEK_STEP: i64 = 5;
 
 const VOLUME_STEP: u8 = 5;
 
-const SETTINGS_COUNT: usize = 5;
+const SETTINGS_COUNT: usize = 6;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfirmAction {
@@ -173,6 +174,9 @@ pub struct App {
     pub help_scroll: u16,
     pub confirm: Option<ConfirmAction>,
 
+    /// Фаза анимации праздничного оформления (переливы гирлянды, снежинки).
+    pub decor_phase: u32,
+
     pub screen: Screen,
     pub settings_back: Screen,
     pub login_token_input: String,
@@ -195,6 +199,7 @@ pub struct App {
     pub library_artists: Vec<Artist>,
     pub library_playlists: Vec<Playlist>,
     pub library_loaded: [bool; 3],
+    pub library_loading: [bool; 3],
 
     pub search: SearchState,
     pub track_list: Option<TrackListState>,
@@ -207,6 +212,8 @@ pub struct App {
     pub lyrics_scroll: f32,
     /// Высота видимой области текста, обновляется при отрисовке.
     pub lyrics_view_height: u16,
+    /// До какого момента ручная прокрутка текста отменяет автоследование.
+    pub lyrics_manual_until: Option<Instant>,
 
     pub playback_source: PlaybackSource,
 
@@ -215,7 +222,7 @@ pub struct App {
     pub ratings_loaded: bool,
 
     wave_seq: u64,
-    library_seq: u64,
+    library_seq: [u64; 3],
     search_seq: u64,
     tracklist_seq: u64,
     audio_seq: u64,
@@ -241,6 +248,10 @@ impl App {
         self.library_artists.clear();
         self.library_playlists.clear();
         self.library_loaded = [false; 3];
+        self.library_loading = [false; 3];
+        for seq in &mut self.library_seq {
+            *seq += 1;
+        }
         self.liked_ids.clear();
         self.disliked_ids.clear();
         self.ratings_loaded = false;
@@ -252,6 +263,7 @@ impl App {
         self.lyrics = LyricsState::default();
         self.cover = CoverState::default();
         self.lyrics_scroll = 0.0;
+        self.lyrics_manual_until = None;
         self.player.stop();
         self.audio_seq += 1;
         self.tracklist_seq += 1;
@@ -350,6 +362,21 @@ impl App {
             .current_index(self.player.engine.position)
     }
 
+    /// Сколько строк занимает текст с учётом вставки отсчёта.
+    fn lyrics_total_rows(&self) -> usize {
+        let countdown = usize::from(
+            self.lyrics
+                .lyrics
+                .next_line(self.player.engine.position)
+                .is_some(),
+        );
+        self.lyrics.lyrics.lines.len() + countdown
+    }
+
+    fn lyrics_max_scroll(&self) -> f32 {
+        (self.lyrics_total_rows() as f32 - self.lyrics_view_height as f32).max(0.0)
+    }
+
     fn ensure_login(&mut self) -> bool {
         if self.has_token() {
             true
@@ -411,6 +438,7 @@ enum ApiEvent {
     Library {
         result: Result<LibraryData, String>,
         tab: LibraryTab,
+        background: bool,
         seq: u64,
     },
     Search {
@@ -480,6 +508,7 @@ pub async fn run() -> anyhow::Result<()> {
         library_artists: Vec::new(),
         library_playlists: Vec::new(),
         library_loaded: [false; 3],
+        library_loading: [false; 3],
         search: SearchState::default(),
         track_list: None,
         show_lyrics: false,
@@ -487,6 +516,7 @@ pub async fn run() -> anyhow::Result<()> {
         cover: CoverState::default(),
         lyrics_scroll: 0.0,
         lyrics_view_height: 0,
+        lyrics_manual_until: None,
         playback_source: PlaybackSource::Other,
         liked_ids: HashSet::new(),
         disliked_ids: HashSet::new(),
@@ -512,9 +542,10 @@ pub async fn run() -> anyhow::Result<()> {
         show_help: false,
         help_scroll: 0,
         confirm: None,
+        decor_phase: 0,
         config,
         wave_seq: 0,
-        library_seq: 0,
+        library_seq: [0; 3],
         search_seq: 0,
         tracklist_seq: 0,
         audio_seq: 0,
@@ -646,6 +677,8 @@ fn handle_api_event(app: &mut App, event: ApiEvent, tx: &mpsc::Sender<ApiEvent>)
                     }
                     if app.screen == Screen::Library {
                         load_library(app, tx);
+                    } else {
+                        prefetch_library(app, tx);
                     }
                 }
             }
@@ -733,36 +766,44 @@ fn handle_api_event(app: &mut App, event: ApiEvent, tx: &mpsc::Sender<ApiEvent>)
                 app.reset_selection();
             }
         }
-        ApiEvent::Library { result, tab, seq } => {
-            if seq != app.library_seq {
+        ApiEvent::Library {
+            result,
+            tab,
+            background,
+            seq,
+        } => {
+            if seq != app.library_seq[tab.index()] {
                 return;
             }
+            app.library_loading[tab.index()] = false;
+            let visible = app.screen == Screen::Library && app.library_tab == tab;
             match result {
                 Ok(data) => {
                     app.library_loaded[tab.index()] = true;
-                    match data {
+                    let summary = match data {
                         LibraryData::Tracks(tracks) => {
                             app.library_tracks = tracks;
-                            app.status_message =
-                                format!("Библиотека: {} любимых треков", app.library_tracks.len());
+                            format!("Библиотека: {} любимых треков", app.library_tracks.len())
                         }
                         LibraryData::Artists(artists) => {
                             app.library_artists = artists;
-                            app.status_message =
-                                format!("Библиотека: {} артистов", app.library_artists.len());
+                            format!("Библиотека: {} артистов", app.library_artists.len())
                         }
                         LibraryData::Playlists(playlists) => {
                             app.library_playlists = playlists;
-                            app.status_message =
-                                format!("Библиотека: {} плейлистов", app.library_playlists.len());
+                            format!("Библиотека: {} плейлистов", app.library_playlists.len())
                         }
+                    };
+                    if !background || visible {
+                        app.status_message = summary;
                     }
-                    if app.screen == Screen::Library && app.library_tab == tab {
+                    if visible {
                         app.reset_selection();
                     }
                 }
                 Err(e) => {
-                    if !handle_session_error(app, &e) {
+                    let session_ended = handle_session_error(app, &e);
+                    if !session_ended && (!background || visible) {
                         app.status_message = format!("Ошибка библиотеки: {e}");
                     }
                 }
@@ -1224,19 +1265,50 @@ fn start_wave_load(app: &mut App, tx: &mpsc::Sender<ApiEvent>, append: bool) {
 }
 
 fn load_library(app: &mut App, tx: &mpsc::Sender<ApiEvent>) {
+    let tab = app.library_tab;
+    load_library_tab(app, tx, tab, false);
+}
+
+/// Фоновая предзагрузка всех вкладок библиотеки, чтобы вход в неё был мгновенным.
+fn prefetch_library(app: &mut App, tx: &mpsc::Sender<ApiEvent>) {
+    for tab in [
+        LibraryTab::Tracks,
+        LibraryTab::Artists,
+        LibraryTab::Playlists,
+    ] {
+        load_library_tab(app, tx, tab, true);
+    }
+}
+
+fn load_library_tab(app: &mut App, tx: &mpsc::Sender<ApiEvent>, tab: LibraryTab, background: bool) {
     if !app.ensure_login() {
         return;
     }
+    let index = tab.index();
+    if app.library_loaded[index] {
+        return;
+    }
+    if app.library_loading[index] {
+        if !background {
+            app.status_message = format!("Загружаем библиотеку: {}...", tab.label());
+        }
+        return;
+    }
     let Some(uid) = app.uid() else {
-        app.status_message = "Не удалось определить UID пользователя".into();
+        if !background {
+            app.status_message = "Не удалось определить UID пользователя".into();
+        }
         return;
     };
-    let tab = app.library_tab;
-    app.library_seq += 1;
-    let seq = app.library_seq;
+
+    app.library_seq[index] += 1;
+    let seq = app.library_seq[index];
     let client = app.client.clone();
     let tx = tx.clone();
-    app.status_message = format!("Загружаем библиотеку: {}...", tab.label());
+    app.library_loading[index] = true;
+    if !background {
+        app.status_message = format!("Загружаем библиотеку: {}...", tab.label());
+    }
 
     tokio::spawn(async move {
         let result = match tab {
@@ -1256,7 +1328,14 @@ fn load_library(app: &mut App, tx: &mpsc::Sender<ApiEvent>) {
                 .map(LibraryData::Playlists)
                 .map_err(|e| e.to_string()),
         };
-        let _ = tx.send(ApiEvent::Library { result, tab, seq }).await;
+        let _ = tx
+            .send(ApiEvent::Library {
+                result,
+                tab,
+                background,
+                seq,
+            })
+            .await;
     });
 }
 
@@ -1570,6 +1649,7 @@ fn sync_lyrics(app: &mut App, tx: &mpsc::Sender<ApiEvent>) {
             app.lyrics = LyricsState::default();
             app.cover = CoverState::default();
             app.lyrics_scroll = 0.0;
+            app.lyrics_manual_until = None;
         }
         return;
     };
@@ -1597,6 +1677,7 @@ fn start_lyrics_load(app: &mut App, track: &Track, tx: &mpsc::Sender<ApiEvent>) 
         ..LyricsState::default()
     };
     app.lyrics_scroll = 0.0;
+    app.lyrics_manual_until = None;
 
     tokio::spawn(async move {
         let result = crate::lyrics::fetch_lyrics(source, &client, &track)
@@ -1659,14 +1740,26 @@ fn update_lyrics_scroll(app: &mut App, dt: Duration) {
     if !app.show_lyrics || app.lyrics_view_height == 0 {
         return;
     }
+
+    if let Some(until) = app.lyrics_manual_until {
+        if Instant::now() < until {
+            return;
+        }
+        app.lyrics_manual_until = None;
+    }
+
     let Some(index) = app.current_lyric_line() else {
-        app.lyrics_scroll = 0.0;
+        // До первой синхронизированной строки показываем начало.
+        // Для обычного текста оставляем позицию, выбранную вручную.
+        if app.lyrics.lyrics.synced {
+            app.lyrics_scroll = 0.0;
+        }
         return;
     };
 
     let height = app.lyrics_view_height as f32;
     let anchor = (height * 0.42).floor();
-    let max_scroll = (app.lyrics.lyrics.lines.len() as f32 - height).max(0.0);
+    let max_scroll = app.lyrics_max_scroll();
     let target = ((index as f32 - anchor).max(0.0)).min(max_scroll);
     let diff = target - app.lyrics_scroll;
     if diff.abs() < 0.01 {
@@ -1675,6 +1768,33 @@ fn update_lyrics_scroll(app: &mut App, dt: Duration) {
         let ease = (dt.as_secs_f32() * 6.0).clamp(0.12, 0.55);
         app.lyrics_scroll += diff * ease;
     }
+}
+
+fn scroll_lyrics(app: &mut App, delta: i32) {
+    if !app.show_lyrics || app.lyrics_view_height == 0 || app.lyrics.lyrics.lines.is_empty() {
+        return;
+    }
+
+    let max_scroll = app.lyrics_max_scroll();
+    let target = (app.lyrics_scroll.round() + delta as f32).clamp(0.0, max_scroll);
+    app.lyrics_scroll = target;
+    app.lyrics_manual_until = app
+        .lyrics
+        .lyrics
+        .synced
+        .then(|| Instant::now() + Duration::from_secs(12));
+}
+
+fn lyrics_scroll_to(app: &mut App, bottom: bool) {
+    if !app.show_lyrics || app.lyrics_view_height == 0 || app.lyrics.lyrics.lines.is_empty() {
+        return;
+    }
+    app.lyrics_scroll = if bottom { app.lyrics_max_scroll() } else { 0.0 };
+    app.lyrics_manual_until = app
+        .lyrics
+        .lyrics
+        .synced
+        .then(|| Instant::now() + Duration::from_secs(12));
 }
 
 fn apply_quality(app: &mut App, quality: Quality, tx: &mpsc::Sender<ApiEvent>) {
@@ -1819,6 +1939,7 @@ fn track_end_action(
 }
 
 fn on_tick(app: &mut App, dt: Duration, tx: &mpsc::Sender<ApiEvent>) {
+    app.decor_phase = app.decor_phase.wrapping_add(1);
     let end = app.player.tick(dt);
     sync_lyrics(app, tx);
     update_lyrics_scroll(app, dt);
@@ -1887,6 +2008,7 @@ fn handle_mpris_command(app: &mut App, command: MprisCommand, tx: &mpsc::Sender<
                 PlayState::Playing | PlayState::Paused
             ) {
                 app.player.seek_by(secs.round() as i64);
+                app.lyrics_manual_until = None;
             }
         }
         MprisCommand::SetPosition(secs) => {
@@ -1896,6 +2018,7 @@ fn handle_mpris_command(app: &mut App, command: MprisCommand, tx: &mpsc::Sender<
             ) {
                 let delta = (secs - app.player.engine.position).round() as i64;
                 app.player.seek_by(delta);
+                app.lyrics_manual_until = None;
             }
         }
         MprisCommand::SetVolume(volume) => {
@@ -1981,9 +2104,16 @@ fn set_lyrics_source(app: &mut App, source: LyricsSource, tx: &mpsc::Sender<ApiE
     // Сбрасываем уже загруженный текст, чтобы он перечитался из нового источника.
     app.lyrics = LyricsState::default();
     app.lyrics_scroll = 0.0;
+    app.lyrics_manual_until = None;
     if app.show_lyrics {
         sync_lyrics(app, tx);
     }
+}
+
+fn set_decor(app: &mut App, decor: Decor) {
+    app.config.decor = decor;
+    let _ = app.config.save();
+    app.status_message = format!("Оформление: {}", decor.label());
 }
 
 fn toggle_setting(app: &mut App, tx: &mpsc::Sender<ApiEvent>) {
@@ -1993,10 +2123,11 @@ fn toggle_setting(app: &mut App, tx: &mpsc::Sender<ApiEvent>) {
             let _ = app.config.save();
             app.status_message = format!("Тема интерфейса: {}", app.config.theme.label());
         }
-        Some(1) => cycle_quality(app, true, tx),
-        Some(2) => cycle_repeat(app, true),
-        Some(3) => set_lyrics_source(app, app.config.lyrics_source.next(), tx),
-        Some(4) => open_wave_setup(app, tx),
+        Some(1) => set_decor(app, app.config.decor.next()),
+        Some(2) => cycle_quality(app, true, tx),
+        Some(3) => cycle_repeat(app, true),
+        Some(4) => set_lyrics_source(app, app.config.lyrics_source.next(), tx),
+        Some(5) => open_wave_setup(app, tx),
         _ => {}
     }
 }
@@ -2012,9 +2143,17 @@ fn cycle_setting(app: &mut App, forward: bool, tx: &mpsc::Sender<ApiEvent>) {
             let _ = app.config.save();
             app.status_message = format!("Тема интерфейса: {}", app.config.theme.label());
         }
-        Some(1) => cycle_quality(app, forward, tx),
-        Some(2) => cycle_repeat(app, forward),
-        Some(3) => {
+        Some(1) => {
+            let decor = if forward {
+                app.config.decor.next()
+            } else {
+                app.config.decor.prev()
+            };
+            set_decor(app, decor);
+        }
+        Some(2) => cycle_quality(app, forward, tx),
+        Some(3) => cycle_repeat(app, forward),
+        Some(4) => {
             let source = if forward {
                 app.config.lyrics_source.next()
             } else {
@@ -2364,6 +2503,12 @@ fn handle_key(
             }
             app.reset_selection();
         }
+        KeyCode::Up if key.modifiers.contains(KeyModifiers::ALT) => scroll_lyrics(app, -1),
+        KeyCode::Down if key.modifiers.contains(KeyModifiers::ALT) => scroll_lyrics(app, 1),
+        KeyCode::PageUp if key.modifiers.contains(KeyModifiers::ALT) => scroll_lyrics(app, -10),
+        KeyCode::PageDown if key.modifiers.contains(KeyModifiers::ALT) => scroll_lyrics(app, 10),
+        KeyCode::Home if key.modifiers.contains(KeyModifiers::ALT) => lyrics_scroll_to(app, false),
+        KeyCode::End if key.modifiers.contains(KeyModifiers::ALT) => lyrics_scroll_to(app, true),
         KeyCode::Up if key.modifiers.contains(KeyModifiers::CONTROL) => {
             adjust_volume(app, VOLUME_STEP as i16)
         }
@@ -2439,8 +2584,14 @@ fn handle_key(
                 app.player.toggle_pause();
             }
         }
-        KeyCode::Left => app.player.seek_by(-SEEK_STEP),
-        KeyCode::Right => app.player.seek_by(SEEK_STEP),
+        KeyCode::Left => {
+            app.player.seek_by(-SEEK_STEP);
+            app.lyrics_manual_until = None;
+        }
+        KeyCode::Right => {
+            app.player.seek_by(SEEK_STEP);
+            app.lyrics_manual_until = None;
+        }
         KeyCode::Char('n') => advance_track(app, true, tx),
         KeyCode::Char('p') => advance_track(app, false, tx),
         KeyCode::Char('+') | KeyCode::Char('=') | KeyCode::Char(']') => {
@@ -2465,6 +2616,7 @@ fn handle_key(
             Screen::Wave => start_wave_load(app, tx, false),
             Screen::Library => {
                 app.library_loaded[app.library_tab.index()] = false;
+                app.library_loading[app.library_tab.index()] = false;
                 load_library(app, tx);
             }
             Screen::Search => run_search(app, tx),

@@ -10,10 +10,17 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub fn draw(f: &mut Frame, app: &mut App, area: Rect) {
     let p = app.palette();
-    let title = if area.width >= 26 {
+    let title = if area.width >= 34 {
+        " Текст · Alt+↑↓ — прокрутка · t "
+    } else if area.width >= 26 {
         " Текст · t — закрыть "
     } else {
         " Текст "
+    };
+    let title = if app.config.decor.festive() {
+        format!(" {}{title}", super::FLAKE)
+    } else {
+        title.to_string()
     };
     let block = Block::new()
         .borders(Borders::ALL)
@@ -148,6 +155,27 @@ pub fn draw(f: &mut Frame, app: &mut App, area: Rect) {
     render_lyrics(f, app, body, p);
 }
 
+fn countdown_row(app: &App, p: Palette) -> Option<Line<'static>> {
+    if !app.lyrics.lyrics.synced || app.lyrics.lyrics.lines.is_empty() {
+        return None;
+    }
+
+    let next = app.lyrics.lyrics.next_line(app.player.engine.position)?;
+    let position_ms = (app.player.engine.position.max(0.0) * 1000.0) as u64;
+    Some(Line::from(Span::styled(
+        format!(
+            "· {} ·",
+            format_remaining(next.time_ms.saturating_sub(position_ms))
+        ),
+        Style::new().fg(p.dim).add_modifier(Modifier::ITALIC),
+    )))
+}
+
+fn format_remaining(remaining_ms: u64) -> String {
+    let seconds = remaining_ms.div_ceil(1000);
+    format!("{}:{:02}", seconds / 60, seconds % 60)
+}
+
 fn render_message(f: &mut Frame, area: Rect, text: &str, p: Palette) {
     let top = area.height / 2;
     let rect = Rect {
@@ -209,30 +237,45 @@ fn render_cover(f: &mut Frame, image: &CoverImage, area: Rect, p: Palette) {
 fn render_lyrics(f: &mut Frame, app: &App, area: Rect, p: Palette) {
     let active = app.current_lyric_line();
     let width = area.width as usize;
-    let lines: Vec<Line<'static>> = app
-        .lyrics
-        .lyrics
-        .lines
-        .iter()
-        .enumerate()
-        .map(|(index, lyric)| {
-            let text = if lyric.text.trim().is_empty() {
-                "♪".to_string()
-            } else {
-                lyric.text.clone()
-            };
-            let (prefix, style) = match active {
-                Some(active) if index == active => {
-                    ("▸ ", Style::new().fg(p.accent).add_modifier(Modifier::BOLD))
-                }
-                Some(active) if index.abs_diff(active) <= 1 => ("  ", Style::new().fg(p.fg)),
-                Some(_) => ("  ", Style::new().fg(p.dim)),
-                None => ("  ", Style::new().fg(p.fg)),
-            };
-            let text = fit(&text, width.saturating_sub(prefix.chars().count()));
-            Line::from(vec![Span::styled(prefix, style), Span::styled(text, style)])
-        })
-        .collect();
+    let mut countdown = countdown_row(app, p);
+    // Отсчёт показываем отдельной строкой между текущей и следующей строкой,
+    // а до начала песни — перед первой строкой.
+    let insert_at = countdown.as_ref().map(|_| match active {
+        Some(active) => active + 1,
+        None => 0,
+    });
+
+    let mut lines: Vec<Line<'static>> =
+        Vec::with_capacity(app.lyrics.lyrics.lines.len() + usize::from(countdown.is_some()));
+    for (index, lyric) in app.lyrics.lyrics.lines.iter().enumerate() {
+        if insert_at == Some(index)
+            && let Some(row) = countdown.take()
+        {
+            lines.push(row);
+        }
+
+        let text = if lyric.text.trim().is_empty() {
+            "♪".to_string()
+        } else {
+            lyric.text.clone()
+        };
+        let (prefix, style) = match active {
+            Some(active) if index == active => {
+                ("▸ ", Style::new().fg(p.accent).add_modifier(Modifier::BOLD))
+            }
+            Some(active) if index.abs_diff(active) <= 1 => ("  ", Style::new().fg(p.fg)),
+            Some(_) => ("  ", Style::new().fg(p.dim)),
+            None => ("  ", Style::new().fg(p.fg)),
+        };
+        let text = fit(&text, width.saturating_sub(prefix.chars().count()));
+        lines.push(Line::from(vec![
+            Span::styled(prefix, style),
+            Span::styled(text, style),
+        ]));
+    }
+    if let Some(row) = countdown {
+        lines.push(row);
+    }
 
     let max_scroll = lines.len().saturating_sub(area.height as usize);
     let scroll = (app.lyrics_scroll.round() as usize).min(max_scroll) as u16;
@@ -346,5 +389,14 @@ mod tests {
         assert_eq!(fit("привет", 10), "привет");
         assert_eq!(fit("привет, мир", 7), "привет…");
         assert_eq!(fit("ああああ", 5), "ああ…");
+    }
+
+    #[test]
+    fn formats_countdown_until_next_line() {
+        assert_eq!(format_remaining(0), "0:00");
+        assert_eq!(format_remaining(1), "0:01");
+        assert_eq!(format_remaining(999), "0:01");
+        assert_eq!(format_remaining(1000), "0:01");
+        assert_eq!(format_remaining(61_200), "1:02");
     }
 }

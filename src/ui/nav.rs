@@ -13,7 +13,11 @@ pub fn draw(f: &mut Frame, app: &App, area: Rect) {
         .border_type(BorderType::Rounded)
         .border_style(Style::new().fg(p.border))
         .title_style(Style::new().fg(p.accent).add_modifier(Modifier::BOLD))
-        .title(" Меню ");
+        .title(if app.config.decor.festive() {
+            " ❄ Меню "
+        } else {
+            " Меню "
+        });
     let inner = block.inner(area);
     f.render_widget(block, area);
 

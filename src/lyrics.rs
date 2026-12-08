@@ -23,6 +23,7 @@ pub async fn fetch_lyrics(
             }
         }
         LyricsSource::Lrclib => fetch_lrclib(track).await,
+        LyricsSource::Genius => fetch_genius(track).await,
         LyricsSource::Auto => fetch_auto(client, track).await,
     }
 }
@@ -50,7 +51,9 @@ async fn fetch_auto(client: &YandexClient, track: &Track) -> Result<String> {
         (Some(_), Some(yandex)) => Ok(yandex),
         (Some(external), None) => Ok(external),
         (None, Some(yandex)) => Ok(yandex),
-        (None, None) => Err(anyhow!("текст песни не найден ни в Яндексе, ни в LRCLIB")),
+        (None, None) => fetch_genius(track)
+            .await
+            .map_err(|_| anyhow!("текст песни не найден ни в Яндексе, ни в LRCLIB, ни в Genius")),
     }
 }
 
@@ -131,6 +134,328 @@ async fn fetch_lrclib(track: &Track) -> Result<String> {
 
     best.map(|(_, text)| text)
         .ok_or_else(|| anyhow!("LRCLIB не нашёл текст для этого трека"))
+}
+
+async fn fetch_genius(track: &Track) -> Result<String> {
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .user_agent(crate::api::USER_AGENT)
+        .build()?;
+    let query = format!("{} {}", track.artist, track.title);
+
+    let response = http
+        .get("https://genius.com/api/search/multi")
+        .header(reqwest::header::ACCEPT, "application/json")
+        .query(&[("q", query)])
+        .send()
+        .await?;
+    if !response.status().is_success() {
+        anyhow::bail!("Genius поиск ответил HTTP {}", response.status());
+    }
+    let body: Value = response.json().await?;
+    let url = genius_song_url(&body, &track.artist, &track.title)
+        .ok_or_else(|| anyhow!("Genius не нашёл песню"))?;
+
+    let response = http
+        .get(url)
+        .header(reqwest::header::ACCEPT, "text/html")
+        .send()
+        .await?;
+    if !response.status().is_success() {
+        anyhow::bail!("Genius вернул HTTP {}", response.status());
+    }
+    let page = response.text().await?;
+    let text = parse_genius_lyrics(&page);
+    if text.trim().is_empty() {
+        anyhow::bail!("Genius не отдал текст песни");
+    }
+    Ok(text)
+}
+
+fn genius_song_url(body: &Value, artist: &str, title: &str) -> Option<String> {
+    let sections = body.pointer("/response/sections")?.as_array()?;
+    let mut best: Option<(i32, String)> = None;
+
+    for section in sections {
+        let Some(hits) = section.get("hits").and_then(Value::as_array) else {
+            continue;
+        };
+        for hit in hits {
+            let Some(result) = hit.get("result") else {
+                continue;
+            };
+            if result.get("_type").and_then(Value::as_str) != Some("song") {
+                continue;
+            }
+            let Some(url) = result.get("url").and_then(Value::as_str) else {
+                continue;
+            };
+            if !url.starts_with("https://genius.com/") {
+                continue;
+            }
+            let candidate_title = result
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let candidate_artist = result
+                .get("primary_artist_names")
+                .or_else(|| result.get("artist_names"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let score = genius_score(candidate_artist, candidate_title, artist, title);
+            if score > 0 && best.as_ref().map(|(best, _)| score > *best).unwrap_or(true) {
+                best = Some((score, url.to_string()));
+            }
+        }
+    }
+
+    best.map(|(_, url)| url)
+}
+
+fn genius_score(candidate_artist: &str, candidate_title: &str, artist: &str, title: &str) -> i32 {
+    let candidate_artist = normalize(&primary_artist(candidate_artist));
+    let candidate_title = normalize(candidate_title);
+    let artist = normalize(&primary_artist(artist));
+    let title = normalize(title);
+
+    let mut score = 0;
+    if candidate_artist == artist {
+        score += 4;
+    } else if candidate_artist.contains(&artist) || artist.contains(&candidate_artist) {
+        score += 2;
+    }
+    if candidate_title == title {
+        score += 4;
+    } else if candidate_title.contains(&title) || title.contains(&candidate_title) {
+        score += 2;
+    }
+    score
+}
+
+fn parse_genius_lyrics(html: &str) -> String {
+    let html = strip_tag_blocks(html, "script");
+    let html = strip_tag_blocks(&html, "style");
+    let mut lines = Vec::new();
+
+    for container in lyric_containers(&html) {
+        let cleaned = strip_excluded_divs(container);
+        for line in html_to_text(&cleaned).lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let lower = line.to_lowercase();
+            if lower == "you might also like" || lower == "embed" {
+                continue;
+            }
+            lines.push(line.to_string());
+        }
+    }
+
+    lines.join("\n")
+}
+
+fn lyric_containers(html: &str) -> Vec<&str> {
+    let mut containers = Vec::new();
+    let mut scan = 0;
+
+    while let Some((start, tag_end, tag)) = find_next_div(html, scan) {
+        if tag.contains("data-lyrics-container=\"true\"")
+            && let Some((close_start, close_end)) = matching_div_end(html, tag_end)
+        {
+            containers.push(&html[tag_end..close_start]);
+            scan = close_end;
+            continue;
+        }
+        scan = tag_end.max(start + 1);
+    }
+
+    containers
+}
+
+fn strip_excluded_divs(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut scan = 0;
+
+    while let Some((start, tag_end, tag)) = find_next_div(html, scan) {
+        if tag.contains("data-exclude-from-selection=\"true\"") {
+            out.push_str(&html[scan..start]);
+            let Some((_, close_end)) = matching_div_end(html, tag_end) else {
+                return out;
+            };
+            scan = close_end;
+        } else {
+            out.push_str(&html[scan..tag_end]);
+            scan = tag_end;
+        }
+    }
+    out.push_str(&html[scan..]);
+    out
+}
+
+fn find_next_div(html: &str, from: usize) -> Option<(usize, usize, &str)> {
+    let mut scan = from;
+    while scan < html.len() {
+        let relative = html[scan..].find('<')?;
+        let start = scan + relative;
+        let end = find_tag_end(html, start)?;
+        let tag = &html[start..end];
+        if tag_matches(tag, "div", false) {
+            return Some((start, end, tag));
+        }
+        scan = end;
+    }
+    None
+}
+
+fn matching_div_end(html: &str, mut scan: usize) -> Option<(usize, usize)> {
+    let mut depth = 1usize;
+    while scan < html.len() {
+        let relative = html[scan..].find('<')?;
+        let start = scan + relative;
+        let end = find_tag_end(html, start)?;
+        let tag = &html[start..end];
+        if tag_matches(tag, "div", false) {
+            depth += 1;
+        } else if tag_matches(tag, "div", true) {
+            depth -= 1;
+            if depth == 0 {
+                return Some((start, end));
+            }
+        }
+        scan = end;
+    }
+    None
+}
+
+fn tag_matches(tag: &str, name: &str, closing: bool) -> bool {
+    let rest = if closing {
+        tag.strip_prefix("</")
+    } else {
+        tag.strip_prefix('<')
+    };
+    let Some(rest) = rest else {
+        return false;
+    };
+    if !rest
+        .get(..name.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(name))
+    {
+        return false;
+    }
+    rest.as_bytes()
+        .get(name.len())
+        .is_none_or(|next| next.is_ascii_whitespace() || *next == b'>' || *next == b'/')
+}
+
+fn find_tag_end(html: &str, start: usize) -> Option<usize> {
+    let mut quote: Option<char> = None;
+    for (offset, ch) in html[start..].char_indices() {
+        match ch {
+            '"' | '\'' if quote == Some(ch) => quote = None,
+            '"' | '\'' if quote.is_none() => quote = Some(ch),
+            '>' if quote.is_none() => return Some(start + offset + 1),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn strip_tag_blocks(html: &str, name: &str) -> String {
+    let lower = html.to_ascii_lowercase();
+    let open = format!("<{name}");
+    let close = format!("</{name}");
+    let mut out = String::with_capacity(html.len());
+    let mut scan = 0;
+
+    while let Some(relative) = lower[scan..].find(&open) {
+        let start = scan + relative;
+        out.push_str(&html[scan..start]);
+        let Some(relative_close) = lower[start..].find(&close) else {
+            return out;
+        };
+        let close_start = start + relative_close;
+        scan = html[close_start..]
+            .find('>')
+            .map(|offset| close_start + offset + 1)
+            .unwrap_or(html.len());
+    }
+    out.push_str(&html[scan..]);
+    out
+}
+
+fn html_to_text(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut scan = 0;
+
+    while scan < html.len() {
+        if html.as_bytes()[scan] == b'<' {
+            let Some(end) = find_tag_end(html, scan) else {
+                break;
+            };
+            let tag = html[scan..end].to_ascii_lowercase();
+            if tag.starts_with("<br")
+                || tag.starts_with("</p")
+                || tag.starts_with("</div")
+                || tag.starts_with("</h")
+            {
+                out.push('\n');
+            }
+            scan = end;
+        } else {
+            let next = html[scan..]
+                .find('<')
+                .map(|offset| scan + offset)
+                .unwrap_or(html.len());
+            out.push_str(&decode_html_entities(&html[scan..next]));
+            scan = next;
+        }
+    }
+
+    out
+}
+
+fn decode_html_entities(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+
+    while let Some(position) = rest.find('&') {
+        out.push_str(&rest[..position]);
+        rest = &rest[position..];
+        let Some(end) = rest.find(';').filter(|end| *end <= 12) else {
+            out.push('&');
+            rest = &rest[1..];
+            continue;
+        };
+        let entity = &rest[1..end];
+        let decoded = match entity {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            "nbsp" => Some(' '),
+            _ => entity
+                .strip_prefix("#x")
+                .or_else(|| entity.strip_prefix("#X"))
+                .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+                .or_else(|| {
+                    entity
+                        .strip_prefix('#')
+                        .and_then(|number| number.parse::<u32>().ok())
+                })
+                .and_then(char::from_u32),
+        };
+        if let Some(ch) = decoded {
+            out.push(ch);
+            rest = &rest[end + 1..];
+        } else {
+            out.push('&');
+            rest = &rest[1..];
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 fn lrclib_text(item: &Value) -> Option<String> {
@@ -268,6 +593,18 @@ impl Lyrics {
             .partition_point(|line| line.time_ms <= position_ms);
         index.checked_sub(1)
     }
+
+    /// Следующая по времени строка после позиции `position_secs`.
+    pub fn next_line(&self, position_secs: f64) -> Option<&LyricLine> {
+        if !self.synced || self.lines.is_empty() {
+            return None;
+        }
+        let position_ms = (position_secs.max(0.0) * 1000.0) as u64;
+        let index = self
+            .lines
+            .partition_point(|line| line.time_ms <= position_ms);
+        self.lines.get(index)
+    }
 }
 
 fn split_timestamps<'a>(line: &'a str, offset_ms: &mut i64) -> (Vec<u64>, &'a str) {
@@ -370,6 +707,61 @@ mod tests {
         assert_eq!(lyrics.current_index(1.0), Some(0));
         assert_eq!(lyrics.current_index(4.0), Some(1));
         assert_eq!(lyrics.current_index(20.0), Some(2));
+    }
+
+    #[test]
+    fn finds_next_line_countdown_target() {
+        let lyrics = Lyrics::parse("[00:01.00]Раз\n[00:03.00]Два\n[00:08.00]Три");
+        assert_eq!(lyrics.next_line(0.5).map(|line| line.time_ms), Some(1000));
+        assert_eq!(lyrics.next_line(1.0).map(|line| line.time_ms), Some(3000));
+        assert_eq!(lyrics.next_line(4.0).map(|line| line.time_ms), Some(8000));
+        assert!(lyrics.next_line(20.0).is_none());
+
+        let plain = Lyrics::parse("Обычный текст");
+        assert!(plain.next_line(0.0).is_none());
+    }
+
+    #[test]
+    fn picks_best_genius_song() {
+        let body = serde_json::json!({
+            "response": {
+                "sections": [
+                    {"hits": [{"result": {
+                        "_type": "song",
+                        "title": "Creep",
+                        "primary_artist_names": "Radiohead",
+                        "url": "https://genius.com/Radiohead-creep-lyrics"
+                    }}]},
+                    {"hits": [{"result": {
+                        "_type": "song",
+                        "title": "Creep",
+                        "primary_artist_names": "Someone Else",
+                        "url": "https://genius.com/Someone-creep-lyrics"
+                    }}]}
+                ]
+            }
+        });
+        assert_eq!(
+            genius_song_url(&body, "Radiohead", "Creep").as_deref(),
+            Some("https://genius.com/Radiohead-creep-lyrics")
+        );
+    }
+
+    #[test]
+    fn parses_genius_lyrics_html() {
+        let html = r#"
+            <script>var fake = "<div>bad</div>";</script>
+            <div data-lyrics-container="true">
+                <div data-exclude-from-selection="true">Contributors</div>
+                First &amp; second<br/>
+                Third &#x27;line&#x27;
+                <div>Nested line</div>
+            </div>
+        "#;
+        assert_eq!(
+            parse_genius_lyrics(html),
+            "First & second\nThird 'line'\nNested line"
+        );
     }
 
     #[test]

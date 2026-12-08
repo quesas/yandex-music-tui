@@ -45,7 +45,13 @@ fn draw_screen(f: &mut Frame, app: &mut App, area: Rect) {
     }
 }
 
-fn panel(title: String, p: crate::theme::Palette) -> Block<'static> {
+fn panel(title: String, app: &App) -> Block<'static> {
+    let p = app.palette();
+    let title = if app.config.decor.festive() {
+        format!(" {}{title}", super::FLAKE)
+    } else {
+        title
+    };
     Block::new()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
@@ -68,7 +74,7 @@ fn draw_wave(f: &mut Frame, app: &mut App, area: Rect) {
     };
     let items = track_items(app, &app.wave[..revealed]);
     let list = List::new(items)
-        .block(panel(title, p))
+        .block(panel(title, app))
         .highlight_style(Style::new().bg(p.highlight_bg).fg(p.highlight_fg))
         .highlight_symbol("");
     f.render_stateful_widget(list, area, &mut app.list_state);
@@ -89,7 +95,7 @@ fn draw_library(f: &mut Frame, app: &mut App, area: Rect) {
     };
 
     let list = List::new(items)
-        .block(panel(title, p))
+        .block(panel(title, app))
         .highlight_style(Style::new().bg(p.highlight_bg).fg(p.highlight_fg))
         .highlight_symbol("");
     f.render_stateful_widget(list, area, &mut app.list_state);
@@ -99,23 +105,24 @@ fn draw_settings(f: &mut Frame, app: &mut App, area: Rect) {
     let p = app.palette();
     let items = vec![
         setting_item(0, "Тема интерфейса", app.config.theme.label(), p),
+        setting_item(1, "Оформление", app.config.decor.label(), p),
         setting_item(
-            1,
+            2,
             "Качество по умолчанию",
             app.config.audio_quality.label(),
             p,
         ),
-        setting_item(2, "Повтор воспроизведения", app.player.repeat.label(), p),
+        setting_item(3, "Повтор воспроизведения", app.player.repeat.label(), p),
         setting_item(
-            3,
+            4,
             "Источник текста песни",
             app.config.lyrics_source.label(),
             p,
         ),
-        setting_item(4, "Настройки Моей волны", "w", p),
+        setting_item(5, "Настройки Моей волны", "w", p),
     ];
     let list = List::new(items)
-        .block(panel(" Настройки ".to_string(), p))
+        .block(panel(" Настройки ".to_string(), app))
         .highlight_style(Style::new().bg(p.highlight_bg).fg(p.highlight_fg))
         .highlight_symbol("");
     f.render_stateful_widget(list, area, &mut app.list_state);
@@ -149,7 +156,7 @@ fn draw_wave_setup(f: &mut Frame, app: &mut App, area: Rect) {
         )))],
     };
     let list = List::new(items)
-        .block(panel(" Настройки Моей волны ".to_string(), p))
+        .block(panel(" Настройки Моей волны ".to_string(), app))
         .highlight_style(Style::new().bg(p.highlight_bg).fg(p.highlight_fg))
         .highlight_symbol("");
     f.render_stateful_widget(list, area, &mut app.list_state);
@@ -250,7 +257,7 @@ fn draw_search(f: &mut Frame, app: &mut App, area: Rect) {
         ]))
         .block(panel(
             format!(" фильтр: {} (Tab) ", app.search.filter.label()),
-            p,
+            app,
         )),
         input_area,
     );
@@ -262,7 +269,7 @@ fn draw_search(f: &mut Frame, app: &mut App, area: Rect) {
     );
     let items = search_items(&app.search.results, app);
     let list = List::new(items)
-        .block(panel(title, p))
+        .block(panel(title, app))
         .highlight_style(Style::new().bg(p.highlight_bg).fg(p.highlight_fg))
         .highlight_symbol("");
     f.render_stateful_widget(list, list_area, &mut app.list_state);
@@ -281,7 +288,7 @@ fn draw_track_list(f: &mut Frame, app: &mut App, area: Rect) {
         .unwrap_or(&[]);
     let items = track_items(app, tracks);
     let list = List::new(items)
-        .block(panel(title, p))
+        .block(panel(title, app))
         .highlight_style(Style::new().bg(p.highlight_bg).fg(p.highlight_fg))
         .highlight_symbol("");
     f.render_stateful_widget(list, area, &mut app.list_state);

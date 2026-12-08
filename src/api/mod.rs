@@ -18,6 +18,12 @@ pub const BASE_URL: &str = "https://api.music.yandex.ru";
 
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// Сколько ID треков запрашивать за один раз (ограничение длины URL).
+const TRACKS_CHUNK: usize = 150;
+
+/// Сколько пачек треков загружать параллельно.
+const TRACKS_CONCURRENCY: usize = 20;
+
 pub const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) YandexMusic/5.62.0 Chrome/136.0.7103.149 Electron/36.4.0 Safari/537.36";
 
 #[derive(Debug)]
@@ -138,22 +144,44 @@ impl YandexClient {
             .get_json(&format!("users/{uid}/likes/tracks"), &[])
             .await?;
         let ids = library_track_ids(&body);
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
 
-        let mut tracks = Vec::new();
-        for chunk in ids.chunks(100) {
-            let body = self
-                .get_json("tracks", &[("trackIds", chunk.join(","))])
-                .await?;
-            let items = body
-                .get("result")
-                .and_then(Value::as_array)
-                .or_else(|| body.as_array());
-            if let Some(items) = items {
-                tracks.extend(items.iter().filter_map(track_from_json));
+        // Каждый запрос к /tracks ограничен длиной URL, поэтому тянем пачками.
+        // Пачки идут параллельно, но результаты собираем в исходном порядке лайков.
+        let mut tracks = Vec::with_capacity(ids.len());
+        for batch in ids.chunks(TRACKS_CHUNK * TRACKS_CONCURRENCY) {
+            let mut handles = Vec::new();
+            for chunk in batch.chunks(TRACKS_CHUNK) {
+                let client = self.clone();
+                let chunk = chunk.to_vec();
+                handles.push(tokio::spawn(
+                    async move { client.tracks_by_ids(&chunk).await },
+                ));
+            }
+            for handle in handles {
+                let parsed = handle
+                    .await
+                    .map_err(|e| anyhow::anyhow!("загрузка пачки треков прервалась: {e}"))??;
+                tracks.extend(parsed);
             }
         }
 
         Ok(tracks)
+    }
+
+    async fn tracks_by_ids(&self, ids: &[String]) -> Result<Vec<Track>> {
+        let body = self
+            .get_json("tracks", &[("trackIds", ids.join(","))])
+            .await?;
+        let items = body
+            .get("result")
+            .and_then(Value::as_array)
+            .or_else(|| body.as_array());
+        Ok(items
+            .map(|items| items.iter().filter_map(track_from_json).collect())
+            .unwrap_or_default())
     }
 
     pub async fn liked_track_ids(&self, uid: u64) -> Result<HashSet<String>> {

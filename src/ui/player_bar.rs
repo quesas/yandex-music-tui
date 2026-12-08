@@ -1,18 +1,44 @@
 use crate::app::App;
+use crate::theme::Palette;
 use ratatui::Frame;
+use ratatui::layout::Alignment;
 use ratatui::prelude::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Gauge, Paragraph};
+use unicode_width::UnicodeWidthStr;
 
 pub fn draw(f: &mut Frame, app: &App, area: Rect) {
     let p = app.palette();
+    let festive = app.config.decor.festive();
+    let title = if festive {
+        Line::from(vec![
+            Span::styled(
+                format!(" {} ", super::FLAKE),
+                Style::new().fg(super::pulse(p, app.decor_phase)),
+            ),
+            Span::styled(
+                "Сейчас играет",
+                Style::new().fg(p.accent).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(" {} ", super::FLAKE),
+                Style::new().fg(super::pulse(p, app.decor_phase + 2)),
+            ),
+        ])
+    } else {
+        Line::from(" Сейчас играет ")
+    };
     let block = Block::new()
         .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
+        .border_type(if festive {
+            BorderType::Double
+        } else {
+            BorderType::Rounded
+        })
         .border_style(Style::new().fg(p.border))
         .title_style(Style::new().fg(p.accent).add_modifier(Modifier::BOLD))
-        .title(" Сейчас играет ");
+        .title(title);
     let inner = block.inner(area);
     f.render_widget(block, area);
 
@@ -91,4 +117,31 @@ pub fn draw(f: &mut Frame, app: &App, area: Rect) {
         volume.push(Span::styled("· mute", Style::new().fg(p.warning)));
     }
     f.render_widget(Paragraph::new(Line::from(volume)), rows[2]);
+
+    if festive {
+        draw_countdown(f, app, p, rows[0]);
+        super::garland(f, p, area, app.decor_phase, "═");
+        super::ornament(f, p, area, app.decor_phase + 1, "═");
+    }
+}
+
+fn draw_countdown(f: &mut Frame, app: &App, p: Palette, area: Rect) {
+    let days = super::days_until_new_year();
+    if days > 90 || area.width < 20 {
+        return;
+    }
+    let text = format!(
+        "{} до Нового года {days} {} ",
+        super::FLAKE,
+        super::plural_days(days)
+    );
+    let used = 3 + UnicodeWidthStr::width(app.player.now_playing().as_str());
+    if used + UnicodeWidthStr::width(text.as_str()) > area.width as usize {
+        return;
+    }
+    f.render_widget(
+        Paragraph::new(Span::styled(text, Style::new().fg(p.dim).bg(p.bg)))
+            .alignment(Alignment::Right),
+        area,
+    );
 }

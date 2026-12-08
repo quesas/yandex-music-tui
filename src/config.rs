@@ -1,5 +1,5 @@
 use crate::player::RepeatMode;
-use crate::theme::Theme;
+use crate::theme::{Decor, Theme};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -55,6 +55,8 @@ pub enum LyricsSource {
     Yandex,
     /// Только сторонний сервис LRCLIB.
     Lrclib,
+    /// Только Genius (обычный текст без таймкодов).
+    Genius,
 }
 
 impl LyricsSource {
@@ -63,6 +65,7 @@ impl LyricsSource {
             Self::Auto => "Авто (Яндекс → LRCLIB)",
             Self::Yandex => "Яндекс",
             Self::Lrclib => "LRCLIB",
+            Self::Genius => "Genius (без таймкодов)",
         }
     }
 
@@ -70,15 +73,17 @@ impl LyricsSource {
         match self {
             Self::Auto => Self::Yandex,
             Self::Yandex => Self::Lrclib,
-            Self::Lrclib => Self::Auto,
+            Self::Lrclib => Self::Genius,
+            Self::Genius => Self::Auto,
         }
     }
 
     pub fn prev(self) -> Self {
         match self {
-            Self::Auto => Self::Lrclib,
+            Self::Auto => Self::Genius,
             Self::Yandex => Self::Auto,
             Self::Lrclib => Self::Yandex,
+            Self::Genius => Self::Lrclib,
         }
     }
 }
@@ -99,6 +104,9 @@ pub struct Config {
     pub volume: u8,
 
     pub theme: Theme,
+
+    /// Оформление плеера: стандартное или новогоднее.
+    pub decor: Decor,
 
     /// Режим повтора: выключен / альбом / текущий трек.
     pub repeat: RepeatMode,
@@ -121,6 +129,7 @@ impl Default for Config {
             audio_quality: Quality::default(),
             volume: 70,
             theme: Theme::default(),
+            decor: Decor::default(),
             repeat: RepeatMode::default(),
             lyrics_source: LyricsSource::default(),
             wave_context: None,
@@ -205,10 +214,27 @@ mod tests {
     fn lyrics_source_cycles_in_both_directions() {
         assert_eq!(LyricsSource::Auto.next(), LyricsSource::Yandex);
         assert_eq!(LyricsSource::Yandex.next(), LyricsSource::Lrclib);
-        assert_eq!(LyricsSource::Lrclib.next(), LyricsSource::Auto);
-        assert_eq!(LyricsSource::Auto.prev(), LyricsSource::Lrclib);
+        assert_eq!(LyricsSource::Lrclib.next(), LyricsSource::Genius);
+        assert_eq!(LyricsSource::Genius.next(), LyricsSource::Auto);
+        assert_eq!(LyricsSource::Auto.prev(), LyricsSource::Genius);
+        assert_eq!(LyricsSource::Genius.prev(), LyricsSource::Lrclib);
         assert_eq!(LyricsSource::Lrclib.prev(), LyricsSource::Yandex);
         assert_eq!(LyricsSource::Yandex.prev(), LyricsSource::Auto);
+    }
+
+    #[test]
+    fn decor_cycles_in_both_directions() {
+        assert_eq!(Decor::Standard.next(), Decor::NewYear);
+        assert_eq!(Decor::NewYear.next(), Decor::Standard);
+        assert_eq!(Decor::Standard.prev(), Decor::NewYear);
+        assert_eq!(Decor::NewYear.prev(), Decor::Standard);
+    }
+
+    #[test]
+    fn config_without_decor_field_defaults_to_standard() {
+        let config: Config = toml::from_str("volume = 50").unwrap();
+        assert_eq!(config.decor, Decor::Standard);
+        assert_eq!(config.volume, 50);
     }
 
     #[test]
